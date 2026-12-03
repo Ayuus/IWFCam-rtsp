@@ -177,8 +177,11 @@ def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
 
 
 def ffmpeg_cmd(rtsp_url, fps):
+    # The raw H.264 stream carries no timing, so stamp every frame with its
+    # arrival time; a fixed -framerate gives non-monotonic DTS (stuttering).
     return ["ffmpeg", "-hide_banner", "-loglevel", "warning",
-            "-f", "h264", "-framerate", str(fps), "-i", "pipe:0",
+            "-fflags", "+genpts+nobuffer", "-use_wallclock_as_timestamps", "1",
+            "-f", "h264", "-i", "pipe:0",
             "-c:v", "copy", "-f", "rtsp", "-rtsp_transport", "tcp", rtsp_url]
 
 
