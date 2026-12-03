@@ -54,8 +54,8 @@ Result: `rtsp://<host-ip>:8554/cam` (H.264 1280x720 + AAC audio).
 On any Linux machine with Docker and the compose plugin:
 
 ```bash
-git clone https://github.com/Ayuus/IWFCam.git
-cd IWFCam
+git clone https://github.com/Ayuus/IWFCam-rtsp.git
+cd IWFCam-rtsp
 nano docker-compose.yml        # set CAM_IP to your camera's IP
 docker compose up -d --build
 docker compose logs -f         # look for "handshake ok" and "last 10s: ..."
