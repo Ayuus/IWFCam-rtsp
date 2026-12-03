@@ -77,7 +77,8 @@ def handshake(sock, cam_ip, cmd_port, token, mode, advertise_ip=None):
 
 
 def parse_packet(data):
-    """-> (frame_index, packet_index, payload) for a video packet, else None."""
+    """-> (frame_index, packet_index, payload, is_audio) for a media packet,
+    else None. Audio packets (flag byte 14) share the frame-index counter."""
     if len(data) < 24 or not data.startswith(b"2TEG"):
         return None
     if struct.unpack_from("<H", data, 4)[0] != 3:
@@ -92,21 +93,107 @@ def parse_packet(data):
         payload = data[off:off + img_len]
     else:
         payload = data[-img_len:]
-    return frame_idx, pkt_idx, payload
+    return frame_idx, pkt_idx, payload, data[14] == 1
+
+
+FULL_PAYLOAD = 1032  # payload of every packet of a frame except the last
 
 
 def assemble(packets):
-    """Join one frame's packets into an Annex-B access unit, or None if a
-    packet is missing. The camera puts one stray byte in front of the
-    00 00 01 start code; it is replaced by a 0 so we get 00 00 00 01."""
+    """Join one frame's packets into an Annex-B access unit.
+    Returns None if the frame is damaged: a packet in the middle is missing,
+    or the last packet is full-size (the real tail was lost)."""
     if not packets or sorted(packets) != list(range(len(packets))):
         return None
+    if len(packets) > 1 and len(packets[len(packets) - 1]) >= FULL_PAYLOAD:
+        return None
     data = b"".join(packets[k] for k in sorted(packets))
+    # The camera puts one stray byte in front of the 00 00 01 start code;
+    # replace it by 0 to get 00 00 00 01.
     if data[1:4] == b"\x00\x00\x01":
         data = b"\x00" + data[1:]
     elif data[:3] != b"\x00\x00\x01" and data[:4] != b"\x00\x00\x00\x01":
         return None
     return data
+
+
+def nal_type(frame):
+    """NAL unit type of an Annex-B access unit (5 = IDR, 7/8 = SPS/PPS)."""
+    i = frame.find(b"\x00\x00\x01")
+    return frame[i + 3] & 0x1F if 0 <= i < 4 and len(frame) > i + 3 else -1
+
+
+REORDER = 3      # a frame is final once a frame this many indexes newer arrived
+MAX_WAIT_S = 0.2
+
+
+class Reassembler:
+    """Collects packets per frame index (packets can arrive slightly out of
+    order), emits frames in order and drops everything after a damaged frame
+    until the next keyframe, so the decoder never shows half-decoded blocks."""
+
+    def __init__(self, out):
+        self.out = out
+        self.pending = {}      # frame index -> [first_seen, is_audio, {pkt: payload}]
+        self.newest = None
+        self.last_final = None
+        self.need_idr = True   # start at the first keyframe
+        self.last_good = 0.0
+        self.reset_stats()
+
+    def reset_stats(self):
+        self.st = dict.fromkeys(("ok", "damaged", "audio", "skipped", "late",
+                                 "full", "bytes"), 0)
+
+    def add(self, fidx, pidx, payload, audio, now):
+        if self.last_final is not None:
+            behind = (self.last_final - fidx) & 0xFFFF
+            if behind < 0x8000:  # same or older than the last emitted frame
+                self.st["late"] += 1  # we already gave up on that frame
+                return
+        fr = self.pending.setdefault(fidx, [now, audio, {}])
+        fr[2][pidx] = payload
+        if self.newest is None or (fidx - self.newest) & 0xFFFF < 0x8000:
+            self.newest = fidx
+        self.release(now)
+
+    def release(self, now):
+        while self.pending:
+            old = max(self.pending, key=lambda k: (self.newest - k) & 0xFFFF)
+            if ((self.newest - old) & 0xFFFF < REORDER
+                    and now - self.pending[old][0] < MAX_WAIT_S):
+                break
+            self.finalize(old, self.pending.pop(old))
+
+    def finalize(self, fidx, fr):
+        if self.last_final is not None:
+            lost = (fidx - self.last_final - 1) & 0xFFFF
+            if lost:
+                self.st["damaged"] += lost  # whole frames never arrived
+                self.need_idr = True
+        self.last_final = fidx
+        if fr[1]:
+            self.st["audio"] += 1
+            return
+        frame = assemble(fr[2])
+        if frame is None:
+            self.st["damaged"] += 1
+            self.need_idr = True
+            return
+        kind = nal_type(frame)
+        if self.need_idr and kind not in (5, 7, 8):
+            self.st["skipped"] += 1  # P-frame that would decode wrongly
+            return
+        if kind == 5:
+            self.need_idr = False
+        self.st["ok"] += 1
+        self.st["bytes"] += len(frame)
+        self.last_good = time.time()
+        try:
+            self.out.put_nowait(frame)
+        except queue.Full:
+            self.st["full"] += 1
+            self.need_idr = True
 
 
 def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
@@ -126,49 +213,36 @@ def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
                 time.sleep(3)
                 continue
             request = stream_request(mode)
-            sock.settimeout(1.0)
-            cur, packets = -1, {}
-            started = last_hb = last_frame = last_stat = time.time()
-            st = {"ok": 0, "lost": 0, "full": 0, "bytes": 0}
+            sock.settimeout(0.2)
+            asm = Reassembler(out)
+            started = last_hb = last_stat = time.time()
             while not stop.is_set():
                 now = time.time()
                 # Repeat the request every second until video flows (a single
                 # request is sometimes ignored), then every HEARTBEAT_S.
-                interval = HEARTBEAT_S if last_frame > started else 1.0
+                interval = HEARTBEAT_S if asm.last_good > started else 1.0
                 if now - last_hb > interval:
                     sock.sendto(request, (cam_ip, cam_port))
                     last_hb = now
                 if now - last_stat >= 10:
-                    log.info("last 10s: %(ok)d frames ok, %(lost)d dropped "
-                             "(missing packets), %(full)d dropped (queue "
-                             "full), %(bytes)d KB", dict(st, bytes=st["bytes"] // 1024))
-                    st = dict.fromkeys(st, 0)
+                    st = dict(asm.st, kb=asm.st["bytes"] // 1024)
+                    log.info("last 10s: %(ok)d video frames ok, %(damaged)d "
+                             "damaged, %(skipped)d skipped until keyframe, "
+                             "%(late)d late packets, %(full)d queue full, "
+                             "%(audio)d audio, %(kb)d KB", st)
+                    asm.reset_stats()
                     last_stat = now
-                if now - last_frame > STALL_S:
+                if now - max(asm.last_good, started) > STALL_S:
                     log.warning("no video for %ds, reconnecting", STALL_S)
                     break
                 try:
                     data, _ = sock.recvfrom(65536)
                 except socket.timeout:
+                    asm.release(now)
                     continue
                 pkt = parse_packet(data)
-                if pkt is None:
-                    continue
-                fidx, pidx, payload = pkt
-                if fidx != cur:
-                    frame = assemble(packets)
-                    if frame:
-                        last_frame = now
-                        st["ok"] += 1
-                        st["bytes"] += len(frame)
-                        try:
-                            out.put_nowait(frame)
-                        except queue.Full:
-                            st["full"] += 1  # ffmpeg is behind: drop, don't block
-                    elif packets and cur != -1:
-                        st["lost"] += 1
-                    cur, packets = fidx, {}
-                packets[pidx] = payload
+                if pkt is not None:
+                    asm.add(*pkt, now)
         except OSError as e:
             log.warning("socket error: %s", e)
             time.sleep(3)
