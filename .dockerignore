@@ -1,0 +1,5 @@
+.git
+*.pcap
+*.pcapng
+*.h264
+__pycache__

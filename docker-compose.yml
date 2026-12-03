@@ -1,0 +1,12 @@
+services:
+  iwfcam:
+    build: .
+    image: iwfcam-rtsp
+    container_name: iwfcam
+    restart: unless-stopped
+    # Host networking: the camera sends its video (UDP) straight to the
+    # machine running this container, so it must see the real LAN address.
+    network_mode: host
+    environment:
+      CAM_IP: 192.168.1.74     # camera IP address
+      # CAM_FPS: 20
