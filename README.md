@@ -1,45 +1,127 @@
 # IWFCam → RTSP
 
-Bridge for cheap IWFCam-app cameras that have no RTSP/ONVIF. It talks the
-camera's UDP "TEG" protocol, reassembles the H.264 stream and republishes it as
-a normal RTSP stream (ffmpeg `-c copy`, no re-encoding) through MediaMTX, so
-Frigate, VLC, Home Assistant, etc. can use it.
-
-Protocol knowledge: [fersatgit/IWFCam](https://github.com/fersatgit/IWFCam),
-[Bedz01/iwfcam-rtsp](https://github.com/Bedz01/iwfcam-rtsp) (MJPEG variant).
-
-## Run
+Bridge for cheap cameras that work with the **IWFCam app** and have no RTSP or
+ONVIF. It speaks the camera's UDP "TEG" protocol, reassembles the H.264 video
+(and the audio), and republishes it as a normal RTSP stream through MediaMTX
+(ffmpeg `-c copy`, video is not re-encoded). Frigate, VLC, Home Assistant,
+Blue Iris, etc. can then use the camera.
 
 ```
+camera --UDP 10104--> iwfcam bridge (Python) --> ffmpeg --> MediaMTX --> rtsp://host:8554/cam
+```
+
+Protocol knowledge: [fersatgit/IWFCam](https://github.com/fersatgit/IWFCam) and
+[Bedz01/iwfcam-rtsp](https://github.com/Bedz01/iwfcam-rtsp) (MJPEG cameras).
+
+## Before you start
+
+- You need the camera's **IP address** (router, or the IWFCam app). Give it a
+  fixed IP (DHCP reservation).
+- The camera accepts **one viewer at a time**. Close the IWFCam app on your
+  phone while the bridge runs, and run only one bridge.
+- The container must use **host networking** (`network_mode: host`). The camera
+  sends its video (UDP) straight to the machine running the container, which
+  does not work behind Docker Desktop's NAT on Windows/macOS. Use Linux or a
+  NAS.
+- The stream has **no authentication**. Keep it on your LAN.
+
+Result: `rtsp://<host-ip>:8554/cam` (H.264 1280x720 + AAC audio).
+
+## Install with Docker Compose (command line)
+
+On any Linux machine with Docker and the compose plugin:
+
+```bash
+git clone https://github.com/Ayuus/IWFCam.git
+cd IWFCam
+nano docker-compose.yml        # set CAM_IP to your camera's IP
 docker compose up -d --build
+docker compose logs -f         # look for "handshake ok" and "last 10s: ..."
 ```
 
-No internet on the target (e.g. a NAS)? Build once on a PC and move the image:
+Update later: `git pull && docker compose up -d --build`.
+Stop: `docker compose down`.
 
+Test with VLC (Media → Open Network Stream): `rtsp://<host-ip>:8554/cam`
+
+### Without a build on the target machine
+
+If the target (for example a NAS) should not download and build anything,
+build once on another amd64/arm64 machine (matching the target's CPU) and move
+the image:
+
+```bash
+# on the build machine
+docker build -t iwfcam-rtsp .
+docker save iwfcam-rtsp -o iwfcam-rtsp.tar
+
+# on the target
+docker load -i iwfcam-rtsp.tar
 ```
-docker save iwfcam-rtsp | gzip > iwfcam-rtsp-amd64.tar.gz   # on the PC
-gunzip -c iwfcam-rtsp-amd64.tar.gz | docker load             # on the NAS
-docker compose up -d                                         # no --build
+
+Then use a compose file that only refers to the image (no `build:`):
+
+```yaml
+services:
+  iwfcam:
+    image: iwfcam-rtsp
+    container_name: iwfcam
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      CAM_IP: 192.168.1.50     # your camera
 ```
 
-(The image architecture must match the target: amd64 or arm64.)
+and run `docker compose up -d` (without `--build`).
 
-Stream: `rtsp://<host-ip>:8554/cam` (no authentication — keep it on your LAN).
+## Install on a Synology NAS (Container Manager, DSM 7.2+)
 
-Use **host networking** (as in `docker-compose.yml`). The camera sends video
-to the container's address over UDP, which does not work behind Docker Desktop
-for Windows/macOS NAT. On a Synology NAS: Container Manager → Project, or
-`docker compose up -d` over SSH.
+Building on the NAS downloads several hundred MB, so it is easier to build the
+image on a PC and import it as a file.
 
-The camera accepts **one viewer at a time**: close the IWFCam app while the
-bridge runs.
+1. **Build and export the image on a PC with Docker** (see the section above):
+   `docker build -t iwfcam-rtsp .` then `docker save iwfcam-rtsp -o iwfcam-rtsp.tar`.
+   The PC and the NAS must have the same CPU architecture (most Synology
+   *Plus* models are amd64; many other models are arm64 — check DSM →
+   Control Panel → Info Center).
+2. **Import the image.** Container Manager → **Image** → **Add** → **Import
+   from file** → choose `iwfcam-rtsp.tar`. Do not unpack the `.tar` itself.
+3. **Create the project.** In File Station create a folder, for example
+   `/docker/iwfcam`. In Container Manager → **Project** → **Create**:
+   - Project name: `iwfcam`
+   - Path: `/docker/iwfcam`
+   - Source: *Create docker-compose.yml* and paste:
+
+     ```yaml
+     services:
+       iwfcam:
+         image: iwfcam-rtsp
+         container_name: iwfcam
+         restart: unless-stopped
+         network_mode: host
+         environment:
+           CAM_IP: 192.168.1.50     # your camera
+     ```
+
+   - Next, finish. The project starts right away.
+4. **Check the log.** Container Manager → **Container** → `iwfcam` → **Log**.
+   You should see `handshake ok`, `ffmpeg started ... (with audio)` and every
+   10 seconds `last 10s: ... video frames ok, 0 damaged ...`.
+5. **Test.** VLC: `rtsp://<NAS-IP>:8554/cam`.
+
+To update: stop and delete the project, delete the old image (Image →
+`iwfcam-rtsp` → Delete), import the new `.tar`, and create the project again.
+Starting a container with *Run* from the image page (instead of the project)
+does not work: it has no `CAM_IP`.
+
+If port 8554 is already in use on the NAS, stop whatever uses it first.
 
 ## Frigate
 
 ```yaml
 go2rtc:
   streams:
-    iwfcam: rtsp://NAS-IP:8554/cam
+    iwfcam: rtsp://HOST-IP:8554/cam
 
 cameras:
   iwfcam:
@@ -48,28 +130,49 @@ cameras:
         - path: rtsp://127.0.0.1:8554/iwfcam
           input_args: preset-rtsp-restream
           roles: [detect, record]
+      output_args:
+        record: preset-record-generic-audio-aac   # only if you want audio
     detect:
       width: 1280
       height: 720
       fps: 5
 ```
 
+Running the bridge on a separate machine (NAS) keeps it away from the Frigate
+server.
+
 ## Settings (environment variables)
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CAM_IP` | – (required) | camera IP |
+| `CAM_IP` | – (required) | camera IP address |
 | `CAM_AUDIO` | 1 | `0` = leave audio out |
 | `CAM_STREAM_MODE` | 3 | 3 = H.264 |
-| `CAM_TOKEN` | `9e8040834b3a` | default token of the camera |
+| `CAM_TOKEN` | `9e8040834b3a` | default token used by these cameras |
 | `UDP_PORT` | 0 (random) | fixed local UDP port |
 | `ADVERTISE_IP` | auto | address the camera sends video to |
+| `RTSP_PUBLISH_URL` | `rtsp://127.0.0.1:8554/cam` | where ffmpeg publishes |
 
-## Known limitations
+## Troubleshooting
 
-- Tested on one camera (H.264, 1280×720, 20 fps, LAN/station mode).
-- After a restart the camera sometimes needs a few reconnect attempts
-  (≈8 s each) before video flows; the bridge retries automatically.
-- Audio (IMA-ADPCM 8 kHz from the camera) is published as AAC 16 kHz mono.
-  Frigate only records it with an audio output preset, e.g.
-  `output_args: {record: preset-record-generic-audio-aac}`.
+- **`error: the following arguments are required: --ip`**: `CAM_IP` is not set.
+  Use the project / compose file above, not *Run* on the image.
+- **`no video for 8s, reconnecting`**: the camera is busy (IWFCam app or a
+  second bridge is connected) or has just been restarted. It can need a few
+  reconnects (about 8 s each); the bridge retries by itself.
+- **No video at all in a normal Docker (bridge) network**: use
+  `network_mode: host`.
+- **Blocky picture**: check the log line `last 10s: ... damaged`. Damaged
+  frames are dropped and the picture freezes until the next keyframe instead
+  of showing blocks. A high number points to a bad wifi link to the camera.
+
+## How it works / limitations
+
+- Tested on one camera: H.264 1280x720, about 24 fps, LAN (station) mode.
+- The camera sends packets slightly out of order; the bridge reorders them
+  within a short window.
+- The H.264 stream has no timing, so ffmpeg stamps frames with their arrival
+  time.
+- Audio is IMA-ADPCM 8 kHz mono from the camera, published as AAC 16 kHz mono.
+- The default token `9e8040834b3a` is what these cameras use out of the box.
+- Camera control (pan/tilt, settings) is not implemented.
