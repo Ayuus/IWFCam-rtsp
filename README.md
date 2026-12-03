@@ -59,7 +59,7 @@ cameras:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CAM_IP` | – (required) | camera IP |
-| `CAM_FPS` | 20 | frame rate the camera delivers |
+| `CAM_AUDIO` | 1 | `0` = leave audio out |
 | `CAM_STREAM_MODE` | 3 | 3 = H.264 |
 | `CAM_TOKEN` | `9e8040834b3a` | default token of the camera |
 | `UDP_PORT` | 0 (random) | fixed local UDP port |
@@ -70,4 +70,6 @@ cameras:
 - Tested on one camera (H.264, 1280×720, 20 fps, LAN/station mode).
 - After a restart the camera sometimes needs a few reconnect attempts
   (≈8 s each) before video flows; the bridge retries automatically.
-- Audio is not supported.
+- Audio (IMA-ADPCM 8 kHz from the camera) is published as AAC 16 kHz mono.
+  Frigate only records it with an audio output preset, e.g.
+  `output_args: {record: preset-record-generic-audio-aac}`.

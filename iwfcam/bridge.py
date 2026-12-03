@@ -123,6 +123,40 @@ def nal_type(frame):
     return frame[i + 3] & 0x1F if 0 <= i < 4 and len(frame) > i + 3 else -1
 
 
+# --- audio: IMA ADPCM, 8 kHz mono, 516-byte blocks (4-byte header + 512 data) ---
+_STEP = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37,
+         41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173,
+         190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+         724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+         2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894,
+         6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289,
+         16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767]
+_INDEX = [-1, -1, -1, -1, 2, 4, 6, 8]
+AUDIO_BLOCK = 516
+
+
+def adpcm_block(block):
+    """One camera audio block -> signed 16-bit little-endian PCM bytes."""
+    pred, idx = struct.unpack_from("<hB", block, 0)
+    idx = min(idx, 88)
+    out = [pred]
+    for byte in block[4:]:
+        for nib in (byte & 15, byte >> 4):
+            step = _STEP[idx]
+            diff = step >> 3
+            if nib & 1:
+                diff += step >> 2
+            if nib & 2:
+                diff += step >> 1
+            if nib & 4:
+                diff += step
+            pred += -diff if nib & 8 else diff
+            pred = max(-32768, min(32767, pred))
+            idx = max(0, min(88, idx + _INDEX[nib & 7]))
+            out.append(pred)
+    return struct.pack("<%dh" % len(out), *out)
+
+
 REORDER = 3      # a frame is final once a frame this many indexes newer arrived
 MAX_WAIT_S = 0.2
 
@@ -132,8 +166,9 @@ class Reassembler:
     order), emits frames in order and drops everything after a damaged frame
     until the next keyframe, so the decoder never shows half-decoded blocks."""
 
-    def __init__(self, out):
+    def __init__(self, out, audio_out=None):
         self.out = out
+        self.audio_out = audio_out
         self.pending = {}      # frame index -> [first_seen, is_audio, {pkt: payload}]
         self.newest = None
         self.last_final = None
@@ -174,6 +209,13 @@ class Reassembler:
         self.last_final = fidx
         if fr[1]:
             self.st["audio"] += 1
+            blk = fr[2].get(0)
+            if (self.audio_out is not None and len(fr[2]) == 1
+                    and blk is not None and len(blk) == AUDIO_BLOCK):
+                try:
+                    self.audio_out.put_nowait(blk)
+                except queue.Full:
+                    pass
             return
         frame = assemble(fr[2])
         if frame is None:
@@ -197,7 +239,7 @@ class Reassembler:
 
 
 def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
-                stop):
+                stop, audio_out=None):
     while not stop.is_set():
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -214,7 +256,7 @@ def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
                 continue
             request = stream_request(mode)
             sock.settimeout(0.2)
-            asm = Reassembler(out)
+            asm = Reassembler(out, audio_out)
             started = last_hb = last_stat = time.time()
             while not stop.is_set():
                 now = time.time()
@@ -250,21 +292,54 @@ def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
             sock.close()
 
 
-def ffmpeg_cmd(rtsp_url, fps):
-    # The raw H.264 stream carries no timing, so stamp every frame with its
-    # arrival time; a fixed -framerate gives non-monotonic DTS (stuttering).
-    return ["ffmpeg", "-hide_banner", "-loglevel", "warning",
-            "-fflags", "+genpts+nobuffer", "-use_wallclock_as_timestamps", "1",
-            "-f", "h264", "-i", "pipe:0",
-            "-c:v", "copy", "-f", "rtsp", "-rtsp_transport", "tcp", rtsp_url]
+def ffmpeg_cmd(rtsp_url, audio_fd=None):
+    # The raw streams carry no timing, so stamp every chunk with its arrival
+    # time; a fixed -framerate gives non-monotonic DTS (stuttering).
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning",
+           "-fflags", "+genpts+nobuffer", "-use_wallclock_as_timestamps", "1",
+           "-f", "h264", "-i", "pipe:0"]
+    if audio_fd is None:
+        return cmd + ["-c:v", "copy", "-f", "rtsp", "-rtsp_transport", "tcp",
+                      rtsp_url]
+    return cmd + ["-use_wallclock_as_timestamps", "1", "-f", "s16le",
+                  "-ar", "8000", "-ac", "1", "-i", "pipe:%d" % audio_fd,
+                  "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+                  "-af", "aresample=async=1:first_pts=0",
+                  "-c:a", "aac", "-b:a", "32k", "-ar", "16000",
+                  "-f", "rtsp", "-rtsp_transport", "tcp", rtsp_url]
 
 
-def publish_loop(frames, rtsp_url, fps, stop):
-    """Feeds frames to ffmpeg; restarts it when it exits."""
+def audio_writer(audio, wfd, halt):
+    while not halt.is_set():
+        try:
+            block = audio.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        try:
+            os.write(wfd, adpcm_block(block))
+        except OSError:
+            return  # ffmpeg is gone
+
+
+def publish_loop(frames, audio, rtsp_url, stop):
+    """Feeds video (and audio) to ffmpeg; restarts it when it exits."""
     while not stop.is_set():
-        proc = subprocess.Popen(ffmpeg_cmd(rtsp_url, fps),
-                                stdin=subprocess.PIPE)
-        log.info("ffmpeg started, publishing to %s", rtsp_url)
+        rfd = wfd = None
+        if audio is not None:
+            rfd, wfd = os.pipe()
+        proc = subprocess.Popen(
+            ffmpeg_cmd(rtsp_url, rfd), stdin=subprocess.PIPE,
+            pass_fds=() if rfd is None else (rfd,))
+        if rfd is not None:
+            os.close(rfd)
+        halt = threading.Event()
+        writer = None
+        if audio is not None:
+            writer = threading.Thread(target=audio_writer, daemon=True,
+                                      args=(audio, wfd, halt))
+            writer.start()
+        log.info("ffmpeg started, publishing to %s%s", rtsp_url,
+                 " (with audio)" if audio is not None else "")
         try:
             while not stop.is_set() and proc.poll() is None:
                 try:
@@ -282,6 +357,10 @@ def publish_loop(frames, rtsp_url, fps, stop):
                 pass
             proc.kill()
             proc.wait()
+            halt.set()
+            if writer is not None:
+                writer.join(timeout=2)
+                os.close(wfd)
         if not stop.is_set():
             log.warning("ffmpeg stopped, restarting in 2s")
             time.sleep(2)
@@ -302,7 +381,9 @@ def main():
                    help="12-char token of SET_UDP_INFO (env CAM_TOKEN)")
     p.add_argument("--mode", type=int, default=int(env("CAM_STREAM_MODE", 3)),
                    help="3 = H.264 (default); other values are untested")
-    p.add_argument("--fps", type=int, default=int(env("CAM_FPS", 20)))
+    p.add_argument("--no-audio", action="store_true",
+                   default=env("CAM_AUDIO", "1") == "0",
+                   help="leave audio out (env CAM_AUDIO=0)")
     p.add_argument("--rtsp-url", default=env("RTSP_PUBLISH_URL",
                                              "rtsp://127.0.0.1:8554/cam"))
     p.add_argument("--debug", action="store_true")
@@ -311,11 +392,12 @@ def main():
                         format="%(asctime)s %(levelname)s %(message)s")
 
     frames, stop = queue.Queue(maxsize=400), threading.Event()
+    audio = None if a.no_audio else queue.Queue(maxsize=200)
     threading.Thread(target=camera_loop, daemon=True, name="camera", args=(
         frames, a.ip, a.cmd_port, a.local_port, a.token.encode()[:12], a.mode,
-        a.advertise_ip, stop)).start()
+        a.advertise_ip, stop, audio)).start()
     try:
-        publish_loop(frames, a.rtsp_url, a.fps, stop)
+        publish_loop(frames, audio, a.rtsp_url, stop)
     except KeyboardInterrupt:
         stop.set()
 
