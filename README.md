@@ -10,8 +10,30 @@ Blue Iris, etc. can then use the camera.
 camera --UDP 10104--> iwfcam bridge (Python) --> ffmpeg --> MediaMTX --> rtsp://host:8554/cam
 ```
 
-Protocol knowledge: [fersatgit/IWFCam](https://github.com/fersatgit/IWFCam) and
-[Bedz01/iwfcam-rtsp](https://github.com/Bedz01/iwfcam-rtsp) (MJPEG cameras).
+This project builds on the work credited at the bottom of this page.
+
+## Tested camera
+
+Developed and tested with this camera from AliExpress, which works with the
+IWFCam app:
+<https://aliexpress.com/item/1005013388707782.html>
+
+Other cameras that use the IWFCam app may work too, but only this one has been
+tested. Sellers change hardware without changing the listing, so there is no
+guarantee that a camera bought later behaves the same.
+
+## This camera speaks H.264
+
+The projects this one is based on target cameras that stream **MJPEG** and have
+to convert every frame (transcode) to make it usable. The camera this bridge was
+developed for already delivers **H.264** directly: after the normal handshake
+the stream is switched to H.264 with a second request (stream mode 3). The
+bridge therefore does not decode or re-encode anything. It only reassembles the
+packets and hands the H.264 data to MediaMTX unchanged (ffmpeg `-c copy`), which
+costs almost no CPU. Audio (IMA-ADPCM) is converted to AAC.
+
+If your camera does MJPEG instead, it is probably one of the (older) models the
+credited projects were written for.
 
 ## Before you start
 
@@ -168,7 +190,7 @@ server.
 
 ## How it works / limitations
 
-- Tested on one camera: H.264 1280x720, about 24 fps, LAN (station) mode.
+- Tested on one camera (see above): H.264 1280x720, about 24 fps, LAN (station) mode.
 - The camera sends packets slightly out of order; the bridge reorders them
   within a short window.
 - The H.264 stream has no timing, so ffmpeg stamps frames with their arrival
@@ -176,6 +198,24 @@ server.
 - Audio is IMA-ADPCM 8 kHz mono from the camera, published as AAC 16 kHz mono.
 - The default token `9e8040834b3a` is what these cameras use out of the box.
 - Camera control (pan/tilt, settings) is not implemented.
+
+## Credits
+
+- **[fersatgit/IWFCam](https://github.com/fersatgit/IWFCam)**: the original
+  reverse-engineering of the camera's UDP "TEG" protocol (handshake, packet
+  layout, frame reassembly), as a Delphi viewer. Everything here starts with
+  that work. (Unlicense)
+- **[Bedz01/iwfcam-rtsp](https://github.com/Bedz01/iwfcam-rtsp)**: Go port that
+  turns the MJPEG stream into RTSP, plus a Python prototype. It showed how to
+  bridge the protocol to RTSP. (Unlicense)
+- **[MediaMTX](https://github.com/bluenviron/mediamtx)** serves the RTSP
+  stream (MIT) and **[FFmpeg](https://ffmpeg.org)** publishes video and audio
+  to it.
+
+What this project adds: support for the H.264 variant (stream mode 3 and the
+two-step start), audio decoding, tolerance for packets arriving out of order
+with resync at keyframes, wall-clock timestamps for ffmpeg, and a ready-to-run
+Docker image with install guides for Docker Compose and Synology.
 
 ## License
 
