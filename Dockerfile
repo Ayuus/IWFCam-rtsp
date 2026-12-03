@@ -1,9 +1,7 @@
 FROM bluenviron/mediamtx:1 AS mtx
 
-FROM python:3.12-slim
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg \
- && rm -rf /var/lib/apt/lists/*
+FROM python:3.12-alpine
+RUN apk add --no-cache ffmpeg bash
 COPY --from=mtx /mediamtx /usr/local/bin/mediamtx
 COPY mediamtx.yml /etc/mediamtx.yml
 WORKDIR /app

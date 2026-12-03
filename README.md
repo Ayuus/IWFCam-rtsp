@@ -14,6 +14,16 @@ Protocol knowledge: [fersatgit/IWFCam](https://github.com/fersatgit/IWFCam),
 docker compose up -d --build
 ```
 
+No internet on the target (e.g. a NAS)? Build once on a PC and move the image:
+
+```
+docker save iwfcam-rtsp | gzip > iwfcam-rtsp-amd64.tar.gz   # on the PC
+gunzip -c iwfcam-rtsp-amd64.tar.gz | docker load             # on the NAS
+docker compose up -d                                         # no --build
+```
+
+(The image architecture must match the target: amd64 or arm64.)
+
 Stream: `rtsp://<host-ip>:8554/cam` (no authentication — keep it on your LAN).
 
 Use **host networking** (as in `docker-compose.yml`). The camera sends video

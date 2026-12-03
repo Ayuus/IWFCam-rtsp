@@ -3,3 +3,4 @@ __pycache__/
 *.pcap
 *.pcapng
 *.h264
+dist/
