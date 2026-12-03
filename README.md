@@ -176,3 +176,7 @@ server.
 - Audio is IMA-ADPCM 8 kHz mono from the camera, published as AAC 16 kHz mono.
 - The default token `9e8040834b3a` is what these cameras use out of the box.
 - Camera control (pan/tilt, settings) is not implemented.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
