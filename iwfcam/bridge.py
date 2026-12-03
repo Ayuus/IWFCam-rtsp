@@ -128,7 +128,8 @@ def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
             request = stream_request(mode)
             sock.settimeout(1.0)
             cur, packets = -1, {}
-            started = last_hb = last_frame = time.time()
+            started = last_hb = last_frame = last_stat = time.time()
+            st = {"ok": 0, "lost": 0, "full": 0, "bytes": 0}
             while not stop.is_set():
                 now = time.time()
                 # Repeat the request every second until video flows (a single
@@ -137,6 +138,12 @@ def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
                 if now - last_hb > interval:
                     sock.sendto(request, (cam_ip, cam_port))
                     last_hb = now
+                if now - last_stat >= 10:
+                    log.info("last 10s: %(ok)d frames ok, %(lost)d dropped "
+                             "(missing packets), %(full)d dropped (queue "
+                             "full), %(bytes)d KB", dict(st, bytes=st["bytes"] // 1024))
+                    st = dict.fromkeys(st, 0)
+                    last_stat = now
                 if now - last_frame > STALL_S:
                     log.warning("no video for %ds, reconnecting", STALL_S)
                     break
@@ -152,10 +159,14 @@ def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
                     frame = assemble(packets)
                     if frame:
                         last_frame = now
+                        st["ok"] += 1
+                        st["bytes"] += len(frame)
                         try:
                             out.put_nowait(frame)
                         except queue.Full:
-                            pass  # ffmpeg is behind: drop rather than block
+                            st["full"] += 1  # ffmpeg is behind: drop, don't block
+                    elif packets and cur != -1:
+                        st["lost"] += 1
                     cur, packets = fidx, {}
                 packets[pidx] = payload
         except OSError as e:
