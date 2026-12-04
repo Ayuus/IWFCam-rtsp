@@ -9,4 +9,6 @@ services:
     network_mode: host
     environment:
       CAM_IP: 192.168.1.50     # camera IP address
-      # CAM_FPS: 20
+      # Optional: password-protect the RTSP stream (watchers need these)
+      # RTSP_USER: viewer
+      # RTSP_PASS: choose-a-password

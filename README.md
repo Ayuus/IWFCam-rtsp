@@ -143,7 +143,7 @@ If port 8554 is already in use on the NAS, stop whatever uses it first.
 ```yaml
 go2rtc:
   streams:
-    iwfcam: rtsp://HOST-IP:8554/cam
+    iwfcam: rtsp://HOST-IP:8554/cam   # with login: rtsp://user:pass@HOST-IP:8554/cam
 
 cameras:
   iwfcam:
@@ -163,11 +163,35 @@ cameras:
 Running the bridge on a separate machine (NAS) keeps it away from the Frigate
 server.
 
+## Password-protect the stream
+
+By default anyone on your LAN can watch `rtsp://<host-ip>:8554/cam`. To require
+a login, set both variables in the compose file / project:
+
+```yaml
+    environment:
+      CAM_IP: 192.168.1.50
+      RTSP_USER: viewer
+      RTSP_PASS: choose-a-password
+```
+
+The stream is then `rtsp://viewer:choose-a-password@<host-ip>:8554/cam`
+(use this URL in Frigate and VLC). The bridge itself publishes from inside the
+container and needs no login. Notes:
+
+- Special characters in the password must be percent-encoded in the URL
+  (`#` = `%23`, `@` = `%40`, `$` = `%24`). Letters and digits avoid this.
+  A single quote (`'`) is not allowed, and MediaMTX rejects some other
+  characters too.
+- RTSP sends the password unencrypted over the LAN: this keeps casual viewers
+  out, it is not strong security. Do not expose port 8554 to the internet.
+
 ## Settings (environment variables)
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CAM_IP` | – (required) | camera IP address |
+| `RTSP_USER` / `RTSP_PASS` | - (no login) | username and password to watch the stream (see below) |
 | `CAM_AUDIO` | 1 | `0` = leave audio out |
 | `CAM_STREAM_MODE` | 3 | 3 = H.264 |
 | `CAM_TOKEN` | `9e8040834b3a` | default token used by these cameras |
