@@ -140,6 +140,9 @@ If port 8554 is already in use on the NAS, stop whatever uses it first.
 
 ## Frigate
 
+(With several cameras, add one `go2rtc` stream and one `cameras:` entry per
+camera, using `/front`, `/garage`, ... instead of `/cam`.)
+
 ```yaml
 go2rtc:
   streams:
@@ -162,6 +165,27 @@ cameras:
 
 Running the bridge on a separate machine (NAS) keeps it away from the Frigate
 server.
+
+## Several cameras
+
+One container can serve several cameras. Instead of `CAM_IP` set `CAMERAS`
+to a list of `name=ip` pairs:
+
+```yaml
+    environment:
+      CAMERAS: front=192.168.1.21,garage=192.168.1.22
+```
+
+Each camera gets its own stream, named after the camera:
+`rtsp://<host-ip>:8554/front` and `rtsp://<host-ip>:8554/garage`. Names may
+contain letters, digits, `-` and `_`. With only `CAM_IP` the stream is called
+`cam`, as before. If one camera uses a different token, add it after the IP:
+`garage=192.168.1.22:0123456789ab`. In the log every line starts with the
+camera name, for example `[front] handshake ok ...`.
+
+Every camera still accepts only one viewer at a time. Give each camera a fixed
+IP, and keep the camera count modest: all of them share the host's wifi/LAN
+and one (small) Python process, ffmpeg only copies the video.
 
 ## Password-protect the stream
 
@@ -190,22 +214,31 @@ container and needs no login. Notes:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CAM_IP` | – (required) | camera IP address |
+| `CAM_IP` | – | IP of a single camera, published as `/cam` |
+| `CAMERAS` | – | several cameras: `name=ip,name=ip`, published as `/name` (use this or `CAM_IP`) |
 | `RTSP_USER` / `RTSP_PASS` | - (no login) | username and password to watch the stream (see below) |
 | `CAM_AUDIO` | 1 | `0` = leave audio out |
 | `CAM_STREAM_MODE` | 3 | 3 = H.264 |
 | `CAM_TOKEN` | `9e8040834b3a` | default token used by these cameras |
 | `UDP_PORT` | 0 (random) | fixed local UDP port |
 | `ADVERTISE_IP` | auto | address the camera sends video to |
-| `RTSP_PUBLISH_URL` | `rtsp://127.0.0.1:8554/cam` | where ffmpeg publishes |
+| `RTSP_PUBLISH_BASE` | `rtsp://127.0.0.1:8554` | where ffmpeg publishes (camera name is appended) |
 
 ## Troubleshooting
 
-- **`error: the following arguments are required: --ip`**: `CAM_IP` is not set.
+- **`error: set CAMERAS (name=ip,...) or CAM_IP`**: neither `CAM_IP` nor `CAMERAS` is set.
   Use the project / compose file above, not *Run* on the image.
 - **`no video for 8s, reconnecting`**: the camera is busy (IWFCam app or a
   second bridge is connected) or has just been restarted. It can need a few
   reconnects (about 8 s each); the bridge retries by itself.
+- **`handshake ok` over and over but never any video**: the camera is stuck,
+  usually after a session of the IWFCam app. Reconnecting does not help (the
+  bridge waits longer between attempts and logs a hint); close the app and
+  power-cycle the camera. The camera has no battery-backed clock, so the
+  time burned into the picture is wrong after every power cycle until you
+  set it again in the IWFCam app (stop the bridge while you do that).
+- **`ffmpeg does not accept data ... restarting it`**: the RTSP server or a
+  reader blocked the stream; the bridge restarts ffmpeg by itself.
 - **No video at all in a normal Docker (bridge) network**: use
   `network_mode: host`.
 - **Blocky picture**: check the log line `last 10s: ... damaged`. Damaged

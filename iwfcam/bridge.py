@@ -9,6 +9,7 @@ import argparse
 import logging
 import os
 import queue
+import re
 import socket
 import struct
 import subprocess
@@ -436,14 +437,54 @@ def publish_loop(frames, audio, rtsp_url, stop, resync=None):
             stop.wait(1)
 
 
+def parse_cameras(spec):
+    """'front=192.168.1.21,garage=192.168.1.22:token' ->
+    [(name, ip, token or None), ...]. The name becomes the RTSP path."""
+    cams = []
+    for item in spec.replace(";", ",").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        name, sep, rest = item.partition("=")
+        ip, _, token = rest.partition(":")
+        name, ip, token = name.strip(), ip.strip(), token.strip()
+        if not sep or not ip or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            raise ValueError("bad camera %r: use name=ip (name: letters, "
+                             "digits, - and _)" % item)
+        if any(n == name for n, _, _ in cams):
+            raise ValueError("camera name %r is used twice" % name)
+        cams.append((name, ip, token or None))
+    if not cams:
+        raise ValueError("no cameras given")
+    return cams
+
+
+def run_camera(name, ip, token, a, rtsp_url, local_port, stop):
+    """Starts the receiving thread and returns the publishing thread."""
+    frames = queue.Queue(maxsize=QUEUE_FRAMES)
+    audio = None if a.no_audio else queue.Queue(maxsize=200)
+    resync = threading.Event()
+    threading.Thread(target=camera_loop, daemon=True, name=name, args=(
+        frames, ip, a.cmd_port, local_port, (token or a.token).encode()[:12],
+        a.mode, a.advertise_ip, stop, audio, resync)).start()
+    t = threading.Thread(target=publish_loop, daemon=True, name=name,
+                         args=(frames, audio, rtsp_url, stop, resync))
+    t.start()
+    return t
+
+
 def main():
     env = os.environ.get
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--ip", default=env("CAM_IP"), required="CAM_IP" not in os.environ,
-                   help="camera IP (env CAM_IP)")
+    p.add_argument("--cameras", default=env("CAMERAS"),
+                   help="name=ip[,name=ip...]; every camera is published as "
+                        "rtsp://host:8554/name (env CAMERAS)")
+    p.add_argument("--ip", default=env("CAM_IP"),
+                   help="single camera IP, published as /cam (env CAM_IP)")
     p.add_argument("--cmd-port", type=int, default=int(env("CAM_PORT", 10104)))
     p.add_argument("--local-port", type=int, default=int(env("UDP_PORT", 0)),
-                   help="fixed local UDP port, 0 = random (env UDP_PORT)")
+                   help="fixed local UDP port, 0 = random; with several "
+                        "cameras the next ports are used too (env UDP_PORT)")
     p.add_argument("--advertise-ip", default=env("ADVERTISE_IP"),
                    help="IP the camera sends video to; needed when the "
                         "container is not on host networking (env ADVERTISE_IP)")
@@ -454,23 +495,40 @@ def main():
     p.add_argument("--no-audio", action="store_true",
                    default=env("CAM_AUDIO", "1") == "0",
                    help="leave audio out (env CAM_AUDIO=0)")
-    p.add_argument("--rtsp-url", default=env("RTSP_PUBLISH_URL",
-                                             "rtsp://127.0.0.1:8554/cam"))
+    p.add_argument("--rtsp-base", default=env("RTSP_PUBLISH_BASE",
+                                              "rtsp://127.0.0.1:8554"),
+                   help="where ffmpeg publishes; the camera name is appended")
+    p.add_argument("--rtsp-url", default=env("RTSP_PUBLISH_URL"),
+                   help="full publish URL, only for a single camera")
     p.add_argument("--debug", action="store_true")
     a = p.parse_args()
     logging.basicConfig(level=logging.DEBUG if a.debug else logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
-
-    frames, stop = queue.Queue(maxsize=QUEUE_FRAMES), threading.Event()
-    resync = threading.Event()
-    audio = None if a.no_audio else queue.Queue(maxsize=200)
-    threading.Thread(target=camera_loop, daemon=True, name="camera", args=(
-        frames, a.ip, a.cmd_port, a.local_port, a.token.encode()[:12], a.mode,
-        a.advertise_ip, stop, audio, resync)).start()
+                        format="%(asctime)s %(levelname)s [%(threadName)s] "
+                               "%(message)s")
     try:
-        publish_loop(frames, audio, a.rtsp_url, stop, resync)
+        if a.cameras:
+            cams = parse_cameras(a.cameras)
+        elif a.ip:
+            cams = [("cam", a.ip, None)]
+        else:
+            p.error("set CAMERAS (name=ip,...) or CAM_IP")
+    except ValueError as e:
+        p.error(str(e))
+
+    stop = threading.Event()
+    threads = []
+    for i, (name, ip, token) in enumerate(cams):
+        url = (a.rtsp_url if a.rtsp_url and len(cams) == 1
+               else "%s/%s" % (a.rtsp_base.rstrip("/"), name))
+        port = a.local_port + i if a.local_port else 0
+        log.info("camera %s: %s -> %s", name, ip, url)
+        threads.append(run_camera(name, ip, token, a, url, port, stop))
+    try:
+        while all(t.is_alive() for t in threads):
+            time.sleep(1)
     except KeyboardInterrupt:
-        stop.set()
+        pass
+    stop.set()
 
 
 if __name__ == "__main__":
