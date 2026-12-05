@@ -159,6 +159,9 @@ def adpcm_block(block):
 
 REORDER = 3      # a frame is final once a frame this many indexes newer arrived
 MAX_WAIT_S = 0.2
+LATE_RESYNC = 50  # this many "late" packets in a row = the counter restarted
+QUEUE_FRAMES = 100  # ~4 s of video; more would only add delay
+WRITE_STALL_S = 5   # ffmpeg not accepting data for this long -> restart it
 
 
 class Reassembler:
@@ -166,9 +169,11 @@ class Reassembler:
     order), emits frames in order and drops everything after a damaged frame
     until the next keyframe, so the decoder never shows half-decoded blocks."""
 
-    def __init__(self, out, audio_out=None):
+    def __init__(self, out, audio_out=None, resync=None):
         self.out = out
         self.audio_out = audio_out
+        self.resync = resync   # Event: set when the publisher restarted
+        self.late_run = 0
         self.pending = {}      # frame index -> [first_seen, is_audio, {pkt: payload}]
         self.newest = None
         self.last_final = None
@@ -178,14 +183,25 @@ class Reassembler:
 
     def reset_stats(self):
         self.st = dict.fromkeys(("ok", "damaged", "audio", "skipped", "late",
-                                 "full", "bytes"), 0)
+                                 "full", "bytes", "resync"), 0)
 
     def add(self, fidx, pidx, payload, audio, now):
         if self.last_final is not None:
             behind = (self.last_final - fidx) & 0xFFFF
             if behind < 0x8000:  # same or older than the last emitted frame
                 self.st["late"] += 1  # we already gave up on that frame
+                self.late_run += 1
+                if self.late_run >= LATE_RESYNC:
+                    # Everything is "old": the camera restarted its frame
+                    # counter. Forget our position and start over.
+                    log.warning("frame counter jumped back, resynchronising")
+                    self.pending.clear()
+                    self.newest = self.last_final = None
+                    self.need_idr = True
+                    self.late_run = 0
+                    self.st["resync"] += 1
                 return
+            self.late_run = 0
         fr = self.pending.setdefault(fidx, [now, audio, {}])
         fr[2][pidx] = payload
         if self.newest is None or (fidx - self.newest) & 0xFFFF < 0x8000:
@@ -217,6 +233,9 @@ class Reassembler:
                 except queue.Full:
                     pass
             return
+        if self.resync is not None and self.resync.is_set():
+            self.resync.clear()    # new ffmpeg: it must start at a keyframe
+            self.need_idr = True
         frame = assemble(fr[2])
         if frame is None:
             self.st["damaged"] += 1
@@ -238,9 +257,20 @@ class Reassembler:
             self.need_idr = True
 
 
+def retry_delay(fails):
+    """Seconds to wait before the next attempt after `fails` sessions in a
+    row without video. The first few retries are immediate; after that back
+    off, so a stuck camera is not hammered with new sessions."""
+    return 0 if fails <= 3 else min(5 * (fails - 3), 30)
+
+
 def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
-                stop, audio_out=None):
+                stop, audio_out=None, resync=None):
+    fails = 0
     while not stop.is_set():
+        delay = retry_delay(fails)
+        if delay and stop.wait(delay):
+            break
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
@@ -248,6 +278,7 @@ def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
             pass
         sock.bind(("0.0.0.0", local_port))
         try:
+            cam_addr = socket.gethostbyname(cam_ip)
             cam_port = handshake(sock, cam_ip, cmd_port, token, mode,
                                  advertise_ip)
             if cam_port is None:
@@ -256,7 +287,7 @@ def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
                 continue
             request = stream_request(mode)
             sock.settimeout(0.2)
-            asm = Reassembler(out, audio_out)
+            asm = Reassembler(out, audio_out, resync)
             started = last_hb = last_stat = time.time()
             while not stop.is_set():
                 now = time.time()
@@ -276,12 +307,22 @@ def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
                     last_stat = now
                 if now - max(asm.last_good, started) > STALL_S:
                     log.warning("no video for %ds, reconnecting", STALL_S)
+                    fails = fails + 1 if asm.last_good <= started else 1
+                    if fails % 10 == 6:
+                        log.warning(
+                            "camera %s answers but sends no video. It may be "
+                            "stuck after another viewer (IWFCam app): close "
+                            "the app and power-cycle the camera", cam_ip)
                     break
                 try:
-                    data, _ = sock.recvfrom(65536)
+                    data, src = sock.recvfrom(65536)
                 except socket.timeout:
                     asm.release(now)
                     continue
+                if src[0] != cam_addr:
+                    continue  # not from our camera
+                if asm.last_good > started:
+                    fails = 0
                 pkt = parse_packet(data)
                 if pkt is not None:
                     asm.add(*pkt, now)
@@ -321,9 +362,25 @@ def audio_writer(audio, wfd, halt):
             return  # ffmpeg is gone
 
 
-def publish_loop(frames, audio, rtsp_url, stop):
-    """Feeds video (and audio) to ffmpeg; restarts it when it exits."""
+def drain(q):
+    try:
+        while True:
+            q.get_nowait()
+    except queue.Empty:
+        pass
+
+
+def publish_loop(frames, audio, rtsp_url, stop, resync=None):
+    """Feeds video (and audio) to ffmpeg; restarts it when it exits or when it
+    stops accepting data (a blocked pipe would otherwise freeze the stream)."""
     while not stop.is_set():
+        # Start clean: old frames would be minutes behind, and the new ffmpeg
+        # must begin at a keyframe.
+        drain(frames)
+        if audio is not None:
+            drain(audio)
+        if resync is not None:
+            resync.set()
         rfd = wfd = None
         if audio is not None:
             rfd, wfd = os.pipe()
@@ -333,11 +390,22 @@ def publish_loop(frames, audio, rtsp_url, stop):
         if rfd is not None:
             os.close(rfd)
         halt = threading.Event()
+        busy = [None]   # start time of the write ffmpeg is currently blocking
         writer = None
         if audio is not None:
             writer = threading.Thread(target=audio_writer, daemon=True,
                                       args=(audio, wfd, halt))
             writer.start()
+
+        def watchdog():
+            while not halt.wait(1):
+                t = busy[0]
+                if t is not None and time.time() - t > WRITE_STALL_S:
+                    log.warning("ffmpeg does not accept data for %ds, "
+                                "restarting it", WRITE_STALL_S)
+                    proc.kill()
+                    return
+        threading.Thread(target=watchdog, daemon=True).start()
         log.info("ffmpeg started, publishing to %s%s", rtsp_url,
                  " (with audio)" if audio is not None else "")
         try:
@@ -346,24 +414,26 @@ def publish_loop(frames, audio, rtsp_url, stop):
                     frame = frames.get(timeout=1)
                 except queue.Empty:
                     continue
+                busy[0] = time.time()
                 proc.stdin.write(frame)
                 proc.stdin.flush()
+                busy[0] = None
         except (BrokenPipeError, OSError):
             pass
         finally:
+            halt.set()
             try:
                 proc.stdin.close()
             except OSError:
                 pass
             proc.kill()
             proc.wait()
-            halt.set()
             if writer is not None:
                 writer.join(timeout=2)
                 os.close(wfd)
         if not stop.is_set():
-            log.warning("ffmpeg stopped, restarting in 2s")
-            time.sleep(2)
+            log.warning("ffmpeg stopped, restarting in 1s")
+            stop.wait(1)
 
 
 def main():
@@ -391,13 +461,14 @@ def main():
     logging.basicConfig(level=logging.DEBUG if a.debug else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
 
-    frames, stop = queue.Queue(maxsize=400), threading.Event()
+    frames, stop = queue.Queue(maxsize=QUEUE_FRAMES), threading.Event()
+    resync = threading.Event()
     audio = None if a.no_audio else queue.Queue(maxsize=200)
     threading.Thread(target=camera_loop, daemon=True, name="camera", args=(
         frames, a.ip, a.cmd_port, a.local_port, a.token.encode()[:12], a.mode,
-        a.advertise_ip, stop, audio)).start()
+        a.advertise_ip, stop, audio, resync)).start()
     try:
-        publish_loop(frames, audio, a.rtsp_url, stop)
+        publish_loop(frames, audio, a.rtsp_url, stop, resync)
     except KeyboardInterrupt:
         stop.set()
 
