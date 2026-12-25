@@ -134,6 +134,12 @@ _STEP = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37,
          16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767]
 _INDEX = [-1, -1, -1, -1, 2, 4, 6, 8]
 AUDIO_BLOCK = 516
+AUDIO_RATE = 8000
+AUDIO_LAG_S = 0.2    # further behind the clock than this -> add silence
+AUDIO_LEAD_S = 0.5   # further ahead than this -> drop a block
+# ffmpeg stops reading video while audio is behind it (which then gets uneven
+# timestamps), so audio is fed this far ahead and shifted back with -itsoffset.
+AUDIO_HEADSTART_S = 0.3
 
 
 def adpcm_block(block):
@@ -335,30 +341,64 @@ def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
 
 
 def ffmpeg_cmd(rtsp_url, audio_fd=None):
-    # The raw streams carry no timing, so stamp every chunk with its arrival
-    # time; a fixed -framerate gives non-monotonic DTS (stuttering).
+    # The raw H.264 stream carries no timing, so stamp every frame with its
+    # arrival time; a fixed -framerate gives non-monotonic DTS (stuttering).
+    # Audio is timed by counting samples; audio_writer keeps that count in step
+    # with the clock. (Arrival-time stamps there made ffmpeg try to fill
+    # decades of silence, which broke playback in browsers.)
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning",
            "-fflags", "+genpts+nobuffer", "-use_wallclock_as_timestamps", "1",
            "-f", "h264", "-i", "pipe:0"]
     if audio_fd is None:
         return cmd + ["-c:v", "copy", "-f", "rtsp", "-rtsp_transport", "tcp",
                       rtsp_url]
-    return cmd + ["-use_wallclock_as_timestamps", "1", "-f", "s16le",
-                  "-ar", "8000", "-ac", "1", "-i", "pipe:%d" % audio_fd,
+    return cmd + ["-itsoffset", str(-AUDIO_HEADSTART_S), "-f", "s16le", "-ar", "8000", "-ac", "1",
+                  "-i", "pipe:%d" % audio_fd,
                   "-map", "0:v", "-map", "1:a", "-c:v", "copy",
-                  "-af", "aresample=async=1:first_pts=0",
                   "-c:a", "aac", "-b:a", "32k", "-ar", "16000",
                   "-f", "rtsp", "-rtsp_transport", "tcp", rtsp_url]
 
 
-def audio_writer(audio, wfd, halt):
+class AudioClock:
+    """Keeps the amount of audio handed to ffmpeg equal to the time passed
+    since the first video frame: lost blocks become silence, and blocks are
+    dropped when the camera's audio clock runs fast."""
+
+    def __init__(self, start):
+        self.start = start - AUDIO_HEADSTART_S
+        self.samples = 0
+
+    def feed(self, pcm, now):
+        """pcm: one decoded block or None. Returns the bytes to write."""
+        behind = now - self.start - self.samples / AUDIO_RATE
+        out = b""
+        if pcm is not None and behind > -AUDIO_LEAD_S:
+            out = pcm
+            behind -= len(pcm) / 2 / AUDIO_RATE
+        if behind > AUDIO_LAG_S:
+            out = b"\x00\x00" * int(behind * AUDIO_RATE) + out
+        self.samples += len(out) // 2
+        return out
+
+
+def audio_writer(audio, wfd, halt, video_started):
+    clock = None
     while not halt.is_set():
         try:
-            block = audio.get(timeout=0.5)
+            block = audio.get(timeout=0.05)
         except queue.Empty:
-            continue
+            block = None
+        if clock is None:
+            if not video_started.is_set():
+                continue  # audio must not start before the picture does
+            drain(audio)  # sound from before the picture
+            block = None
+            clock = AudioClock(time.time())
+        data = clock.feed(None if block is None else adpcm_block(block),
+                          time.time())
         try:
-            os.write(wfd, adpcm_block(block))
+            while data:
+                data = data[os.write(wfd, data):]
         except OSError:
             return  # ffmpeg is gone
 
@@ -393,9 +433,10 @@ def publish_loop(frames, audio, rtsp_url, stop, resync=None):
         halt = threading.Event()
         busy = [None]   # start time of the write ffmpeg is currently blocking
         writer = None
+        video_started = threading.Event()
         if audio is not None:
             writer = threading.Thread(target=audio_writer, daemon=True,
-                                      args=(audio, wfd, halt))
+                                      args=(audio, wfd, halt, video_started))
             writer.start()
 
         def watchdog():
@@ -419,6 +460,7 @@ def publish_loop(frames, audio, rtsp_url, stop, resync=None):
                 proc.stdin.write(frame)
                 proc.stdin.flush()
                 busy[0] = None
+                video_started.set()
         except (BrokenPipeError, OSError):
             pass
         finally:
