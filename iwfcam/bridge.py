@@ -32,6 +32,22 @@ def stream_request(mode):
     return bytes(msg)
 
 
+TIME_MSG_ID = 0x15     # message number the IWFCam app uses for "set clock"
+TIME_RESYNC_S = 3600   # set the clock again this often
+
+
+def time_request(now):
+    """Set the camera clock (the time burned into the picture): local date and
+    time in separate fields plus the Unix time, as the IWFCam app sends it
+    every time it connects."""
+    t = time.localtime(now)
+    body = struct.pack("<8I", t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour,
+                       t.tm_min, t.tm_sec, int(now), 0)
+    head = struct.pack("<HHIIIII", 1, 20 + len(body), 1, TIME_MSG_ID, 2,
+                       len(body), 0)
+    return b"2TEG" + head + body
+
+
 def local_ip_for(target):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -100,14 +116,19 @@ def parse_packet(data):
 FULL_PAYLOAD = 1032  # payload of every packet of a frame except the last
 
 
-def assemble(packets):
+def assemble(packets, partial=False):
     """Join one frame's packets into an Annex-B access unit.
     Returns None if the frame is damaged: a packet in the middle is missing,
-    or the last packet is full-size (the real tail was lost)."""
-    if not packets or sorted(packets) != list(range(len(packets))):
+    or the last packet is full-size (the real tail was lost).
+    With partial=True a damaged frame is joined from what did arrive, as long
+    as its first packet (with the header) is there."""
+    if not packets or 0 not in packets:
         return None
-    if len(packets) > 1 and len(packets[len(packets) - 1]) >= FULL_PAYLOAD:
-        return None
+    if not partial:
+        if sorted(packets) != list(range(len(packets))):
+            return None
+        if len(packets) > 1 and len(packets[len(packets) - 1]) >= FULL_PAYLOAD:
+            return None
     data = b"".join(packets[k] for k in sorted(packets))
     # The camera puts one stray byte in front of the 00 00 01 start code;
     # replace it by 0 to get 00 00 00 01.
@@ -173,11 +194,14 @@ WRITE_STALL_S = 5   # ffmpeg not accepting data for this long -> restart it
 
 class Reassembler:
     """Collects packets per frame index (packets can arrive slightly out of
-    order), emits frames in order and drops everything after a damaged frame
-    until the next keyframe, so the decoder never shows half-decoded blocks."""
+    order) and emits frames in order. When data is lost it either passes on
+    what did arrive (show_damaged: the picture keeps moving, with blocks until
+    the next keyframe) or drops everything until that keyframe (the picture
+    freezes, never shows blocks)."""
 
-    def __init__(self, out, audio_out=None, resync=None):
+    def __init__(self, out, audio_out=None, resync=None, show_damaged=True):
         self.out = out
+        self.show_damaged = show_damaged
         self.audio_out = audio_out
         self.resync = resync   # Event: set when the publisher restarted
         self.late_run = 0
@@ -228,7 +252,8 @@ class Reassembler:
             lost = (fidx - self.last_final - 1) & 0xFFFF
             if lost:
                 self.st["damaged"] += lost  # whole frames never arrived
-                self.need_idr = True
+                if not self.show_damaged:
+                    self.need_idr = True
         self.last_final = fidx
         if fr[1]:
             self.st["audio"] += 1
@@ -246,8 +271,12 @@ class Reassembler:
         frame = assemble(fr[2])
         if frame is None:
             self.st["damaged"] += 1
-            self.need_idr = True
-            return
+            if self.show_damaged:
+                frame = assemble(fr[2], partial=True)
+            else:
+                self.need_idr = True
+            if frame is None:
+                return
         kind = nal_type(frame)
         if self.need_idr and kind not in (5, 7, 8):
             self.st["skipped"] += 1  # P-frame that would decode wrongly
@@ -261,7 +290,23 @@ class Reassembler:
             self.out.put_nowait(frame)
         except queue.Full:
             self.st["full"] += 1
-            self.need_idr = True
+            if not self.show_damaged:
+                self.need_idr = True
+
+
+def kernel_drops(sock):
+    """Packets the kernel threw away because this socket's receive buffer was
+    full (Linux only), or None when unknown."""
+    try:
+        inode = str(os.fstat(sock.fileno()).st_ino)
+        with open("/proc/net/udp") as f:
+            for line in f:
+                col = line.split()
+                if len(col) > 12 and col[9] == inode:
+                    return int(col[12])
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def retry_delay(fails):
@@ -272,7 +317,8 @@ def retry_delay(fails):
 
 
 def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
-                stop, audio_out=None, resync=None):
+                stop, audio_out=None, resync=None, show_damaged=True,
+                set_time=False):
     fails = 0
     while not stop.is_set():
         delay = retry_delay(fails)
@@ -294,8 +340,13 @@ def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
                 continue
             request = stream_request(mode)
             sock.settimeout(0.2)
-            asm = Reassembler(out, audio_out, resync)
+            log.info("receive buffer: %d KB", sock.getsockopt(
+                socket.SOL_SOCKET, socket.SO_RCVBUF) // 1024)
+            drops = kernel_drops(sock) or 0
+            asm = Reassembler(out, audio_out, resync, show_damaged)
             started = last_hb = last_stat = time.time()
+            last_time_sync = 0
+            time_confirmed = False
             while not stop.is_set():
                 now = time.time()
                 # Repeat the request every second until video flows (a single
@@ -304,12 +355,22 @@ def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
                 if now - last_hb > interval:
                     sock.sendto(request, (cam_ip, cam_port))
                     last_hb = now
+                # Only once video flows; repeat until the camera answers.
+                if set_time and asm.last_good > started and now - last_time_sync > (
+                        TIME_RESYNC_S if time_confirmed else 5):
+                    sock.sendto(time_request(now), (cam_ip, cam_port))
+                    last_time_sync = now
+                    time_confirmed = False
                 if now - last_stat >= 10:
-                    st = dict(asm.st, kb=asm.st["bytes"] // 1024)
+                    total = kernel_drops(sock)
+                    st = dict(asm.st, kb=asm.st["bytes"] // 1024,
+                              drops="?" if total is None else total - drops)
+                    drops = total or drops
                     log.info("last 10s: %(ok)d video frames ok, %(damaged)d "
                              "damaged, %(skipped)d skipped until keyframe, "
                              "%(late)d late packets, %(full)d queue full, "
-                             "%(audio)d audio, %(kb)d KB", st)
+                             "%(audio)d audio, %(kb)d KB, %(drops)s packets dropped "
+                             "by this host", st)
                     asm.reset_stats()
                     last_stat = now
                 if now - max(asm.last_good, started) > STALL_S:
@@ -330,6 +391,12 @@ def camera_loop(out, cam_ip, cmd_port, local_port, token, mode, advertise_ip,
                     continue  # not from our camera
                 if asm.last_good > started:
                     fails = 0
+                if (not time_confirmed and last_time_sync
+                        and data[:4] == b"2TEG" and data[4:6] != b"\x03\x00"
+                        and data[12:16] == struct.pack("<I", TIME_MSG_ID)):
+                    time_confirmed = True
+                    log.info("camera clock set to %s",
+                             time.strftime("%Y-%m-%d %H:%M:%S %Z"))
                 pkt = parse_packet(data)
                 if pkt is not None:
                     asm.add(*pkt, now)
@@ -508,7 +575,8 @@ def run_camera(name, ip, token, a, rtsp_url, local_port, stop):
     resync = threading.Event()
     threading.Thread(target=camera_loop, daemon=True, name=name, args=(
         frames, ip, a.cmd_port, local_port, (token or a.token).encode()[:12],
-        a.mode, a.advertise_ip, stop, audio, resync)).start()
+        a.mode, a.advertise_ip, stop, audio, resync,
+        a.on_loss == "show", a.set_time == "1")).start()
     t = threading.Thread(target=publish_loop, daemon=True, name=name,
                          args=(frames, audio, rtsp_url, stop, resync))
     t.start()
@@ -534,6 +602,15 @@ def main():
                    help="12-char token of SET_UDP_INFO (env CAM_TOKEN)")
     p.add_argument("--mode", type=int, default=int(env("CAM_STREAM_MODE", 3)),
                    help="3 = H.264 (default); other values are untested")
+    p.add_argument("--on-loss", choices=("show", "freeze"),
+                   default=env("CAM_ON_LOSS") or "show",
+                   help="lost video data: show = keep playing with blocks, "
+                        "freeze = hold the picture until the next keyframe "
+                        "(env CAM_ON_LOSS)")
+    p.add_argument("--set-time", choices=("0", "1"),
+                   default=env("CAM_SET_TIME") or ("1" if env("TZ") else "0"),
+                   help="set the camera clock to local time; on by default "
+                        "when TZ is set (env CAM_SET_TIME)")
     p.add_argument("--no-audio", action="store_true",
                    default=env("CAM_AUDIO", "1") == "0",
                    help="leave audio out (env CAM_AUDIO=0)")
@@ -547,6 +624,8 @@ def main():
     logging.basicConfig(level=logging.DEBUG if a.debug else logging.INFO,
                         format="%(asctime)s %(levelname)s [%(threadName)s] "
                                "%(message)s")
+    if a.on_loss not in ("show", "freeze"):
+        p.error("CAM_ON_LOSS must be show or freeze, not %r" % a.on_loss)
     try:
         if a.cameras:
             cams = parse_cameras(a.cameras)
@@ -557,6 +636,9 @@ def main():
     except ValueError as e:
         p.error(str(e))
 
+    if a.set_time != "1":
+        log.info("camera clock is left alone; set TZ (for example "
+                 "Europe/Amsterdam) to have it set")
     stop = threading.Event()
     threads = []
     for i, (name, ip, token) in enumerate(cams):

@@ -217,6 +217,9 @@ container and needs no login. Notes:
 | `CAM_IP` | – | IP of a single camera, published as `/cam` |
 | `CAMERAS` | – | several cameras: `name=ip,name=ip`, published as `/name` (use this or `CAM_IP`) |
 | `RTSP_USER` / `RTSP_PASS` | - (no login) | username and password to watch the stream (see below) |
+| `CAM_ON_LOSS` | `show` | lost video data: `show` keeps playing with blocks until the next keyframe, `freeze` holds the last good picture instead |
+| `TZ` | - | your time zone, for example `Europe/Amsterdam`; the bridge then sets the camera clock (the time shown in the picture) on connect and every hour |
+| `CAM_SET_TIME` | 1 if `TZ` is set | `0` = never touch the camera clock |
 | `CAM_AUDIO` | 1 | `0` = leave audio out |
 | `CAM_STREAM_MODE` | 3 | 3 = H.264 |
 | `CAM_TOKEN` | `9e8040834b3a` | default token used by these cameras |
@@ -234,16 +237,19 @@ container and needs no login. Notes:
 - **`handshake ok` over and over but never any video**: the camera is stuck,
   usually after a session of the IWFCam app. Reconnecting does not help (the
   bridge waits longer between attempts and logs a hint); close the app and
-  power-cycle the camera. The camera has no battery-backed clock, so the
-  time burned into the picture is wrong after every power cycle until you
-  set it again in the IWFCam app (stop the bridge while you do that).
+  power-cycle the camera. (The camera loses its clock on a power cycle; with
+  `TZ` set the bridge sets it again.)
 - **`ffmpeg does not accept data ... restarting it`**: the RTSP server or a
   reader blocked the stream; the bridge restarts ffmpeg by itself.
 - **No video at all in a normal Docker (bridge) network**: use
   `network_mode: host`.
-- **Blocky picture**: check the log line `last 10s: ... damaged`. Damaged
-  frames are dropped and the picture freezes until the next keyframe instead
-  of showing blocks. A high number points to a bad wifi link to the camera.
+- **Blocky or smeared picture, or a frozen picture**: video data gets lost
+  between camera and host (the camera uses UDP without retransmission). Check
+  the log line `last 10s: ... damaged`. `packets dropped by this host` above 0
+  means the receive buffer is too small (raise `net.core.rmem_max` on the
+  host); 0 means the loss is in the wifi or network. With `CAM_ON_LOSS: freeze`
+  you get a still picture instead of blocks. If a browser player stalls on the
+  damaged frames, use `freeze` too.
 
 ## How it works / limitations
 
@@ -254,7 +260,7 @@ container and needs no login. Notes:
   time.
 - Audio is IMA-ADPCM 8 kHz mono from the camera, published as AAC 16 kHz mono.
 - The default token `9e8040834b3a` is what these cameras use out of the box.
-- Camera control (pan/tilt, settings) is not implemented.
+- Camera control (pan/tilt, settings) is not implemented, except setting the clock.
 
 ## Credits
 

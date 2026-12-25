@@ -1,7 +1,7 @@
 FROM bluenviron/mediamtx:1 AS mtx
 
 FROM python:3.12-alpine
-RUN apk add --no-cache ffmpeg bash
+RUN apk add --no-cache ffmpeg bash tzdata
 COPY --from=mtx /mediamtx /usr/local/bin/mediamtx
 COPY mediamtx.yml /etc/mediamtx.yml
 WORKDIR /app

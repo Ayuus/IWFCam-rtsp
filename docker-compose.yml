@@ -15,3 +15,7 @@ services:
       # Optional: password-protect the RTSP stream (watchers need these)
       # RTSP_USER: viewer
       # RTSP_PASS: choose-a-password
+      # Your time zone: the bridge then sets the camera clock (time in picture)
+      TZ: Europe/Amsterdam
+      # On lost video data: show blocks (default) or freeze the picture
+      # CAM_ON_LOSS: freeze
